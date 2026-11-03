@@ -26,8 +26,30 @@ def detect_nrm_type(nrm_image:Image.Image) -> Nrm_type:
     Will not detect DirectX or BRDF because they aren't
     easily detectable.
     """
-    nrm_image = nrm_image.resize((64,64))
-    nrm_pixels = nrm_image.load()
+
+    # first resize whatever we have to 64x64 before trying to detect.
+    # because the detection code is probably unoptimized and expensive
+    # and also it's python so it's extra slow. and the detection
+    # is supposed to happen instantly when you open the program so it
+    # can't be slow.
+     
+    # we use bicubic resampling for expected and nearest neighbor for
+    # always_expected
+
+    # we also need to preserve transparent pixels when resizing so we
+    # have to do a workaround
+
+    alpha_bicubic = nrm_image.getchannel("A").resize((64,64))
+    alpha_nearest = nrm_image.getchannel("A").resize((64,64),Image.Resampling.NEAREST)
+
+    nrm_image_nearest = nrm_image.convert("RGB").resize((64,64),Image.Resampling.NEAREST)
+    nrm_image_bicubic = nrm_image.convert("RGB").resize((64,64))
+
+    nrm_image_bicubic.putalpha(alpha_bicubic)
+    nrm_image_nearest.putalpha(alpha_nearest)
+
+    nrm_pixels = nrm_image_bicubic.load()
+    nrm_pixels_nearest = nrm_image_nearest.load()
 
     avrg_color_scores = {}
 
@@ -40,26 +62,29 @@ def detect_nrm_type(nrm_image:Image.Image) -> Nrm_type:
       for y in range(64):
         #print()
         current_pixel = nrm_pixels[x,y]
+        current_pixel_nearest = nrm_pixels_nearest[x,y]
         blues.append(current_pixel[2])
 
+        # if all channels of a pixel are 0 or 255, then it usually means it's a dummy pixel for outside the uvs
+        probably_outside_uv_pixel = all(c in (0,255) for c in current_pixel_nearest)
+
         for nrm_type in nrm_types:
-        # for each nrm type
-            if nrm_type.avrg_color is None:
+
+            if nrm_type.avrg_color is None: #means we should not try to detect it as detecting it is hard. currently applies for directx and brdf.
                 avrg_color_scores[nrm_type].append(0)
                 continue
 
             current_scores_expected = []
             current_scores_always_expected = []
 
-            if nrm_type.code == 'xyz_' and current_pixel == (0,0,0,0):
-                continue #opengl normal maps sometimes have 0,0,0,0 pixels outside uv boundries and we don't want those to affect calculation
-
             for i, (expected, always_expected) in enumerate(zip(nrm_type.avrg_color,nrm_type.always_color)):
-            # for each channel
+
+                if probably_outside_uv_pixel: #do not include pixels that are probably outside the uvs in our calculation
+                    break
 
                 if always_expected is not None:
-                    #check if always-expected value matches or not. always-expected has more weight and is more strict.
-                    if round(current_pixel[i]/6) == round(always_expected/6):
+                    #always_expected has more weight and is more strict.
+                    if round(current_pixel_nearest[i]/6) == round(always_expected/6):
                         current_scores_always_expected.append(255)
                     else:
                         current_scores_always_expected.append(0)
@@ -69,25 +94,25 @@ def detect_nrm_type(nrm_image:Image.Image) -> Nrm_type:
                     continue
 
                 current_scores_expected.append(255 - abs(current_pixel[i] - expected))
+            else:
+                #print(current_scores_expected,current_scores_always_expected,nrm_type.display_name)
+                current_avarage = sum(current_scores_expected)/len(current_scores_expected)
+                current_avarage = (current_avarage+sum(current_scores_always_expected)) / (len(current_scores_always_expected)+1)
 
-            #print(current_scores_expected,current_scores_always_expected,nrm_type.display_name)
-            current_avarage = sum(current_scores_expected)/len(current_scores_expected)
-            current_avarage = (current_avarage+sum(current_scores_always_expected)) / (len(current_scores_always_expected)+1)
-
-            avrg_color_scores[nrm_type].append(current_avarage)
+                avrg_color_scores[nrm_type].append(current_avarage)
 
     for name,scores in avrg_color_scores.items():
 
-        avrg_color_scores[name] = sum(scores)/len(scores) #because sometimes we skip adding scores
-        #print(name, sum(scores)/len(scores))
+        avrg_color_scores[name] = sum(scores)/len(scores) # /len because sometimes we skip adding scores
+        print(name, sum(scores)/len(scores))
 
     winners = sorted(avrg_color_scores.items(), key=lambda a: a[1], reverse=True)
 
     winner = winners[0][0]
 
-    # common mistake: sees two-channel as rxgb 255, so check only blue channel again
-
     #print(winners[0][0].code, winners[1][0].code, sum(blues)/64)
+
+    # common mistake: sees two-channel as rxgb 255, so check only blue channel again
 
     if (winners[0][0].code=='_yzx' and
         winners[1][0].code=='_y_x' and
@@ -95,7 +120,6 @@ def detect_nrm_type(nrm_image:Image.Image) -> Nrm_type:
 
         winner = winners[1][0]
 
-    #print('winner:', winner )
     return winner
 
 def convert_nrm_type(
@@ -105,6 +129,7 @@ def convert_nrm_type(
         brdf_image:Image.Image,
         brdf_filename:str
     ) -> Image.Image:
+
     nrm_pixels_orig = nrm_image_orig.load()
     width, height = nrm_image_orig.size
     nrm_image_new:Image.Image = Image.new("RGBA", (width,height))
@@ -117,11 +142,13 @@ def convert_nrm_type(
         "r" in out_type.code
     ):
         brdf_pixels = brdf_image.load()
-        print(f"Using {brdf_filename} for roughness")
+        print(f"\n(!) Using {brdf_filename} for roughness.\n")
 
-    prev_rgba = None
+    # Each converted pixel is remembered so if we come across a pixel
+    # that's exactly the same as a previous one, we save time.
+    # This makes conversion much faster
 
-    cached = {} #orig_rgba255: new_rgba255
+    cached = {} #(orig_rgba255, roughness_from_brdf): new_rgba255
     
     for img_x in range(width):
       for img_y in range(height):
@@ -142,7 +169,7 @@ def convert_nrm_type(
 
         brdf_roughness = brdf_roughness_255/255 *2 -1
 
-        # ======= to x,y,z,r =======
+        # ======= get values from image =======
 
         for idx, nrm_val in enumerate(src_type.code):
 
@@ -170,9 +197,7 @@ def convert_nrm_type(
             elif nrm_val =="D":
                 dy = current_channel
 
-        # ======= to nrm image =======
-
-        rgba_float = [0,0,0,0]
+        # ======= to x,y,z,r or d,D,r =======
 
         if "x" in out_type.code and x is None and dx is not None:
             nrm_length = sqrt(dx**2 + dy**2 + 1)
@@ -193,6 +218,10 @@ def convert_nrm_type(
 
         if "r" in out_type.code and r is None and brdf_roughness is not None:
             r = brdf_roughness
+
+        # ======= to nrm image =======
+
+        rgba_float = [0,0,0,0]
         
         for idx, nrm_val in enumerate(out_type.code):
             if nrm_val == "x":
@@ -236,14 +265,6 @@ def main():
         print()
 
     nrm_file = Path(nrm_path)
-    # backup_nrm_file = Path(nrm_path+".bak")
-
-    # try:
-    #     backup_nrm_file.write_bytes(
-    #         nrm_file.read_bytes()
-    #     )
-    # except FileNotFoundError:
-    #     error("Path is invalid.")
 
     try:
         nrm_image = Image.open(nrm_file).convert('RGBA')
@@ -251,6 +272,8 @@ def main():
         error("File was not found.")
     except IOError:
         error("Image can't be opened, likely invalid.")
+
+    # look for brdf files with the same name as nrm file
 
     brdf_image = brdf_filename= None
 
@@ -313,7 +336,7 @@ def main():
         Nrm_type('RXGB-R',        (None,128,255,128),    (None,None,None,None),  "ryzx"), #trans-blue
         Nrm_type('B128',          (128,128,128,None),    (None,None,None,255),   "xyZ_"), #gray
         Nrm_type('RXGB-B128-R',   (None,128,128,128),    (None,None,None,None),  "ryZx"), #trans-teal - trans-pink
-        Nrm_type('TwoChannel-R',  (None,128,None,128),   (None,None,255,None),   "_y_x"), #trans-pink
+        Nrm_type('TwoChannel',    (None,128,None,128),   (None,None,255,None),   "_y_x"), #trans-pink
         Nrm_type('Derivative',    (128,128,None,None),   (None,None,0,255),      "dD-_"), #green
         Nrm_type('BRDF',          None,                  (None,None,None,None),  "_r__"), #any
     )
@@ -381,7 +404,7 @@ def main():
         brdf_filename,
     )
 
-    output_nrm_file = nrm_file.parent / (nrm_file.stem + "_new_" + out_nrm_type.display_name + ".png")
+    output_nrm_file = nrm_file.parent / (nrm_file.stem + "_new.png")
     
     converted_nrm_image.save(output_nrm_file)
     print("Saved.")
