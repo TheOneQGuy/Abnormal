@@ -24,7 +24,7 @@ This image shows the same normal map converted to each type (in order):
 
 You can usually rely on the automatic detection and only type the ID for the type you want to convert to. In cases where the detection is wrong, type both the input and output type (e.g. `3, 6` for DirectX to B128).
 
-The output image is saved with this filename: {original path and name}\_new_{nrm type}.png
+The output image is saved with this filename: {original path and name}\_new.png
 
 Note that the script only exports as png, and need to convert it to a DDS yourself to use it in a game.
 
