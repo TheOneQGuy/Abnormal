@@ -104,7 +104,7 @@ def detect_nrm_type(nrm_image:Image.Image) -> Nrm_type:
     for name,scores in avrg_color_scores.items():
 
         avrg_color_scores[name] = sum(scores)/len(scores) # /len because sometimes we skip adding scores
-        print(name, sum(scores)/len(scores))
+        #print(name, sum(scores)/len(scores))
 
     winners = sorted(avrg_color_scores.items(), key=lambda a: a[1], reverse=True)
 
@@ -340,8 +340,10 @@ def main():
         Nrm_type('Derivative',    (128,128,None,None),   (None,None,0,255),      "dD-_"), #green
         Nrm_type('BRDF',          None,                  (None,None,None,None),  "_r__"), #any
     )
-
-    detected_nrm_type = detect_nrm_type(nrm_image)
+    try:
+        detected_nrm_type = detect_nrm_type(nrm_image)
+    except Exception:
+        detected_nrm_type = nrm_types[0]
 
     nrm_types_toprint = ''
 
